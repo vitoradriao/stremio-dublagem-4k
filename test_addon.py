@@ -1,5 +1,7 @@
 import json
 import random
+import wave
+from array import array
 import subprocess
 import sys
 import tempfile
@@ -89,14 +91,36 @@ class DublagemTest(unittest.TestCase):
         self.assertNotIn((video["url"], audio["url"]), pairs)
         self.assertTrue(all(mirror["url"] not in pair for pair in pairs))
 
-    def test_alinha_pela_faixa_compartilhada(self):
+    def test_acha_o_trecho_pelo_envelope_do_audio(self):
         randomizer = random.Random(14)
-        donor = [randomizer.random() for _ in range(900)]
-        self.assertEqual(addon.shared_audio_shift(donor[228:628], donor), 440)
-        self.assertIsNone(addon.shared_audio_shift([1.0] * 400, donor))
-        self.assertIsNone(addon.shared_audio_shift(donor[:400], donor[:400] * 2))
+        candidate = [[randomizer.gauss(0, 1) for _ in range(7000)] for _ in range(2)]
+        lag, score, lead = addon.find_lag([feature[2302:3302] for feature in candidate], candidate)
+        self.assertEqual(lag, 2302)
+        self.assertGreater(score, 0.99)
+        # Noise that is not smooth loses part of the rough score when the lag falls between blocks.
+        self.assertGreater(lead, 0.3)
+        self.assertIsNone(addon.find_lag([[1.0] * 1000] * 2, candidate))
 
-    def test_alinhamento_usa_imagem_quando_audio_original_atrasa(self):
+    def test_alinha_pelo_audio_quando_a_dublada_tem_logos_a_mais(self):
+        randomizer = random.Random(21)
+        gains = [randomizer.choice((200, 1500, 6000, 20000)) for _ in range(3600 + 137)]
+        with tempfile.TemporaryDirectory() as directory:
+            original, dubbed = Path(directory) / "original.wav", Path(directory) / "dublado.wav"
+            self.noise_track(original, gains[137:])
+            self.noise_track(dubbed, gains)
+            offset = addon.audio_offset(str(original), str(dubbed), (0, 0), 360, 373.7)
+        self.assertAlmostEqual(offset, -13700, delta=20)
+
+    def noise_track(self, path, gains, rate=4000):
+        randomizer = random.Random(len(gains))
+        samples = array("h", (int(gain * randomizer.uniform(-1, 1)) for gain in gains for _ in range(rate // 10)))
+        with wave.open(str(path), "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(rate)
+            output.writeframes(samples.tobytes())
+
+    def test_audio_decide_e_imagem_fica_de_reserva(self):
         image = {"index": 0, "codec_type": "video", "width": 3840, "duration": "1000"}
         english = {"index": 1, "codec_type": "audio", "tags": {"language": "eng"}}
         portuguese = {"index": 2, "codec_type": "audio", "tags": {"language": "pt-BR"}}
@@ -106,11 +130,21 @@ class DublagemTest(unittest.TestCase):
         inputs = {video_url: source, dub_url: donor}
         with (
             patch.object(addon, "probe", side_effect=inputs.__getitem__),
-            patch.object(addon, "shared_audio_offset", return_value=440),
-            patch.object(addon, "auto_offset", return_value=-750) as align,
+            patch.object(addon, "audio_offset", side_effect=[None, 13700]) as by_sound,
+            patch.object(addon, "auto_offset", return_value=-750) as by_image,
         ):
             args, offset = addon.mux_arguments(video_url, dub_url, label_confirms_audio=True)
-        align.assert_called_once()
+        self.assertEqual([call.args[2] for call in by_sound.call_args_list], [(1, 1), (1, 2)])
+        by_image.assert_not_called()
+        self.assertEqual((offset, args[args.index("-itsoffset") + 1]), (13700, "13.700"))
+
+        with (
+            patch.object(addon, "probe", side_effect=inputs.__getitem__),
+            patch.object(addon, "audio_offset", return_value=None),
+            patch.object(addon, "auto_offset", return_value=-750) as by_image,
+        ):
+            args, offset = addon.mux_arguments(video_url, dub_url, label_confirms_audio=True)
+        by_image.assert_called_once()
         self.assertEqual(args[args.index("-ss") + 1], "0.750")
         self.assertNotIn("-itsoffset", args)
         self.assertEqual(offset, -750)

@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import json
 import math
+import operator
 import os
 import re
 import shutil
@@ -31,7 +32,7 @@ MAX_SHIFT = 5
 WINDOW = 12
 MANIFEST = {
     "id": "local.dublagem4k",
-    "version": "0.3.1",
+    "version": "0.3.2",
     "name": "Dublagem 4K Local",
     "description": "Combina vídeo 4K e dublagem em português durante a reprodução.",
     "resources": ["stream"],
@@ -288,66 +289,114 @@ def shared_audio_tracks(video_info, dub_info, selected):
     return None
 
 
-def audio_envelope(source, track, start, length):
+FRAME = 0.02  # seconds per envelope value
+AUDIO_SEARCH = 60  # seconds a release may start earlier or later than the 4K
+
+
+def soundtrack_pairs(video_info, dub_info, selected):
+    """Tracks to correlate: the same language on both sides first, then the dub against the original mix,
+    which shares its music and effects."""
+    pairs = [shared] if (shared := shared_audio_tracks(video_info, dub_info, selected)) else []
+    original = next((track for track in audio_streams(video_info)
+                     if not re.search(r"comment|coment", track.get("tags", {}).get("title", ""), re.I)), None)
+    if original:
+        pairs.append((original["index"], selected["index"]))
+    return list(dict.fromkeys(pairs))
+
+
+def audio_envelopes(source, track, start, length):
+    """Log power every 20 ms of the whole mix and of the lows, where music and effects outweigh dialogue."""
     raw = run_tool("ffmpeg", [
         "-hide_banner", "-v", "error", "-nostdin", *input_options(source),
-        "-ss", f"{start:.3f}", "-i", source, "-map", f"0:{track}", "-t", str(length),
-        "-vn", "-sn", "-dn", "-ac", "1", "-af", "highpass=f=100,lowpass=f=600",
-        "-ar", "2000", "-f", "s16le", "-",
-    ], timeout=16)
-    pcm = struct.unpack(f"<{len(raw) // 2}h", raw)
-    return [
-        math.log1p(sum(value * value for value in pcm[index:index + 40]) / 40)
-        for index in range(0, len(pcm) - 39, 40)
-    ]
+        "-ss", f"{start:.3f}", "-i", source, "-map", f"0:{track}", "-t", f"{length:.3f}", "-vn", "-sn", "-dn",
+        # Resampling to 300 Hz is a much steeper low-pass than the biquad filters.
+        "-af", "aformat=channel_layouts=mono,asplit[mix][low];[mix]aeval=val(0)*val(0),aresample=50,aformat=flt:50:mono[a];"
+               "[low]aresample=300,aeval=val(0)*val(0),aresample=50,aformat=flt:50:mono[b];[a][b]amerge=inputs=2",
+        "-f", "f32le", "-",
+    ], timeout=60)
+    values = struct.unpack(f"<{len(raw) // 4}f", raw)
+    return [[math.log(max(value, 0.0) + 1e-7) for value in values[channel::2]] for channel in (0, 1)]
 
 
-def shared_audio_shift(reference, candidates):
-    if len(reference) < 375 or len(candidates) <= len(reference):
+def correlate(reference, candidate, lags):
+    """Normalized correlation of the reference against the candidate at each lag."""
+    size = len(reference)
+    mean = statistics.fmean(reference)
+    pattern = [value - mean for value in reference]
+    norm = math.sqrt(sum(value * value for value in pattern))
+    sums, squares = [0.0], [0.0]
+    for value in candidate:
+        sums.append(sums[-1] + value)
+        squares.append(squares[-1] + value * value)
+    scores = {}
+    for lag in lags:
+        if 0 <= lag <= len(candidate) - size:
+            total = sums[lag + size] - sums[lag]
+            spread = squares[lag + size] - squares[lag] - total * total / size
+            if norm > 1e-6 and spread > 1e-6:
+                scores[lag] = sum(map(operator.mul, pattern, candidate[lag:lag + size])) / (norm * math.sqrt(spread))
+    return scores
+
+
+def find_lag(reference, candidate):
+    """Lag in frames where both reference envelopes best fit the candidate ones, its score and its lead."""
+    def scores(references, candidates, lags):
+        mix, bass = (correlate(r, c, lags) for r, c in zip(references, candidates))
+        return {lag: (mix[lag] + bass[lag]) / 2 for lag in mix.keys() & bass.keys()}
+
+    def coarse(values):
+        # Ten values per second keep a two-minute search fast in pure Python.
+        return [statistics.fmean(values[index:index + 5]) for index in range(0, len(values) - 4, 5)]
+
+    rough = scores([coarse(v) for v in reference], [coarse(v) for v in candidate], range(len(candidate[0]) // 5 + 1))
+    if not rough:
+        return None
+    best = max(rough, key=rough.get)
+    runner_up = max((score for lag, score in rough.items() if abs(lag - best) > 5), default=-1.0)
+    fine = scores(reference, candidate, range(5 * best - 5, 5 * best + 6))
+    if not fine:
+        return None
+    lag = max(fine, key=fine.get)
+    return lag, fine[lag], rough[best] - runner_up
+
+
+def audio_offset(video, dub, tracks, video_duration, dub_duration):
+    """Delay in ms that puts the dub on the 4K timeline, or None when the soundtracks do not match clearly."""
+    if min(video_duration, dub_duration) < 300:
         return None
 
-    def center(window):
-        mean = statistics.fmean(window)
-        values = [value - mean for value in window]
-        norm = math.sqrt(sum(value * value for value in values))
-        return values, max(norm, 1e-9)
-
-    pattern, reference_norm = center(reference)
-    scores = []
-    for index in range(len(candidates) - len(reference) + 1):
-        window, norm = center(candidates[index:index + len(reference)])
-        similarity = sum(a * b for a, b in zip(pattern, window)) / (reference_norm * norm)
-        scores.append((similarity, index))
-
-    score, index = max(scores)
-    runner_up = max((value for value, other in scores if abs(other - index) > 10), default=score)
-    if score >= 0.72 and score - runner_up >= 0.10:
-        return MAX_SHIFT * 1000 - index * 20
-    return None
-
-
-def shared_audio_offset(video, dub, tracks, video_duration, dub_duration):
-    common_duration = min(video_duration, dub_duration)
-    if common_duration < 140:
-        return None
-
-    def match(fraction):
-        start = round(common_duration * fraction, 3)
+    def measure(fraction, expected, search, length):
+        start = video_duration * fraction
+        dub_start = max(0.0, start - expected - search)
         try:
-            reference = audio_envelope(video, tracks[0], start, 8)
-            donor = audio_envelope(dub, tracks[1], start - MAX_SHIFT, 8 + 2 * MAX_SHIFT)
+            reference = audio_envelopes(video, tracks[0], start, length)
+            candidate = audio_envelopes(dub, tracks[1], dub_start, start - expected + search + length - dub_start)
         except (MediaError, OSError, subprocess.TimeoutExpired):
             return None
-        return shared_audio_shift(reference, donor)
+        found = find_lag(reference, candidate)
+        if found is None or found[1] < 0.3:
+            return None
+        lag, _, lead = found
+        return fraction, start - dub_start - lag * FRAME, lead
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        offsets = list(pool.map(match, (0.05, 0.25, 0.49, 0.72, 0.90)))
-    matches = [offset for offset in offsets if offset is not None]
-    if len(matches) < 3 or all(offset is None for offset in offsets[:2]) or all(offset is None for offset in offsets[-2:]):
+    print("Comparando o áudio das duas versões para estimar o atraso...")
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        # A wide search needs 20 s and a clear lead: 0.12 kept every right answer and no wrong one on real releases.
+        wide = [found for found in pool.map(lambda fraction: measure(fraction, 0, AUDIO_SEARCH, 20), (0.3, 0.5))
+                if found and found[2] >= 0.12]
+        if not wide:
+            return None
+        expected = statistics.median(offset for _, offset, _ in wide)
+        narrow = [found for found in pool.map(lambda fraction: measure(fraction, expected, 1, 10), (0.1, 0.7, 0.85))
+                  if found]
+    # Different mixes of the same cut disagree by up to ~0.12 s; a different cut jumps by seconds.
+    matches = [(fraction, offset) for fraction, offset, _ in wide + narrow if abs(offset - expected) <= 0.2]
+    offsets = [offset for _, offset in matches]
+    fractions = [fraction for fraction, _ in matches]
+    if len(matches) < 3 or min(fractions) > 0.3 or max(fractions) < 0.7 or max(offsets) - min(offsets) > 0.2:
         return None
-    adjustment = round(statistics.median(matches))
-    if max(matches) - min(matches) > 200 or abs(dub_duration + adjustment / 1000 - video_duration) > 3:
-        raise MediaError("A faixa de áudio em comum indica diferenças de corte ou velocidade.")
+    adjustment = round(statistics.median(offsets) * 1000)
+    print(f"Ajuste estimado pelo áudio: {adjustment:+d} ms ({len(matches)} de 5 trechos conferidos).")
     return adjustment
 
 
@@ -369,6 +418,9 @@ def mux_arguments(video, dub, selected=None, offset=None, *, label_confirms_audi
             selected = tracks[0]["index"]
     selected = choose_audio(dub_info, selected)
     video_duration = duration(video_info, image)
+    for tracks in soundtrack_pairs(video_info, dub_info, selected) if offset is None else ():
+        if (offset := audio_offset(video, dub, tracks, video_duration, duration(dub_info, selected))) is not None:
+            break
     if offset is None:
         dub_image = video_stream(dub_info)
         if dub_image is None:
@@ -376,15 +428,7 @@ def mux_arguments(video, dub, selected=None, offset=None, *, label_confirms_audi
         dub_video_duration = duration(dub_info, dub_image)
         if abs(video_duration - dub_video_duration) > MAX_SHIFT + 3:
             raise MediaError("As durações do vídeo indicam cortes ou velocidades diferentes.")
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            # Only a consistency guard, so it runs alongside the image check instead of before it.
-            guard = None
-            if label_confirms_audio and (shared := shared_audio_tracks(video_info, dub_info, selected)):
-                guard = pool.submit(shared_audio_offset, video, dub, shared, video_duration, dub_video_duration)
-            # The shared soundtrack can be delayed against its own video.
-            offset = auto_offset(video, dub, image, dub_image, video_duration, dub_video_duration, parallel=label_confirms_audio)
-            if guard:
-                guard.result()
+        offset = auto_offset(video, dub, image, dub_image, video_duration, dub_video_duration, parallel=label_confirms_audio)
     dub_duration = duration(dub_info, selected)
     offset_seconds = offset / 1000
     if not -dub_duration < offset_seconds < video_duration:
