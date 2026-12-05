@@ -20,6 +20,20 @@ Em **4K · PT-BR sob demanda · TorBox**, os dois fluxos são lidos pela rede du
 
 O projeto usa Python 3.10 ou superior, FFmpeg e FFprobe. No computador em que foi desenvolvido, os binários portáteis já estão em %LOCALAPPDATA%\StremioDublagem4K\ffmpeg. Em outro computador, coloque [FFmpeg e FFprobe](https://ffmpeg.org/download.html) no PATH. O Stremio Desktop aceita o mesmo manifesto, e a descoberta automática lê as fontes do perfil do Nuvio neste PC.
 
+## Na TV (Fire Stick)
+
+O servidor agora escuta na rede local e sobe junto com o Windows pelo atalho **Dublagem 4K Local**. No Nuvio da TV, adicione o manifesto pelo IPv4 deste PC:
+
+~~~text
+http://192.168.1.2:7014/manifest.json
+~~~
+
+O IP pode mudar se o roteador trocar o endereço; confira o IPv4 atual neste PC. O Fire Stick e o PC precisam estar na mesma rede. O PC tem que ficar ligado e com o servidor rodando.
+
+Na TV, a primeira fonte é **4K · PT-BR · HLS · permite avançar**, que o ExoPlayer lê nativamente. O áudio Português (Brasil) já vem como padrão; o áudio original fica como segunda opção. Dá para pausar, avançar e retomar. O primeiro play leva cerca de 19 s porque o servidor abre os dois fluxos e corta o primeiro segmento; os saltos levam de 11 a 13 s. No PC, a fonte EDL continua vindo primeiro, porque o mpv lê o roteiro sem passar pelo HLS.
+
+O HLS foi medido no Carros 4K com o libmpv deste PC: 19,3 s para iniciar, 13,0 s para saltar para 45 min e 10,8 s para voltar para 10 min, com diferença de áudio e vídeo entre 33 e 42 ms. O Fire Stick ainda não foi testado; se o vídeo engasgar ou o áudio atrasar, registre o modelo da TV e o horário.
+
 ## Preparar um episódio
 
 Pegue os dois arquivos do mesmo episódio. Você pode usar arquivos baixados pelo TorBox ou links diretos HTTPS para o vídeo. Para comparação automática, os links precisam permitir que o FFmpeg salte para outras partes do arquivo. Arquivos locais foram usados no teste de reprodução. Com links diretos, o programa lê as fontes pela rede e grava o MKV final antes do play.
@@ -49,5 +63,5 @@ Acrescente **--audio-track 2** ao comando de preparo, usando o índice exibido. 
 
 O modo automático compara primeiro o áudio. Quando a versão dublada também traz o idioma do 4K, ele compara essas duas faixas. Se não houver, ou se elas não baterem, compara a dublagem com a mixagem original do 4K, que tem as mesmas músicas e efeitos. Ele procura o trecho até 60 s antes ou depois e confere cinco pontos entre 10% e 85% do vídeo. O ajuste só vale se os pontos concordarem em 0,2 s, e a precisão é de 20 ms. Se o áudio não decidir, ele compara cinco janelas de imagem e estima um ajuste de até aproximadamente cinco segundos, em passos de 100 ms. Se os trechos não coincidirem o suficiente ou indicarem mudanças de atraso, ele interrompe o preparo. Para duas versões do mesmo corte com atraso conhecido, use **--offset-ms -600** para adiantar o áudio em 600 ms ou **--offset-ms 350** para atrasá-lo em 350 ms. Diferenças de corte ou velocidade podem exigir sincronização por trecho.
 
-Os testes usaram uma amostra sintética 4K HEVC de 10 bits com sinalização PQ. Conferiram o SHA-256 de cada pacote de vídeo, a correção de 600 ms de atraso, a rejeição de um corte diferente e a leitura do MKV pelo endereço HTTP local, inclusive por intervalos de bytes. O teste real em A Escuta, T1E1, usou vídeo 2160p e áudio do Blu-ray 720p dual áudio, ambos via Torrentio com TorBox. O Nuvio Desktop reproduziu a faixa Português (Brasil). O SHA-256 do vídeo HEVC ficou idêntico. O cliente Stremio Desktop ainda não foi testado neste computador. O alinhamento pelo áudio estimou +13,72 s em Carros, com 4K UHD e dublagem WEB-DL open matte 18,8 s mais longa, que a comparação de imagem rejeitava, e −20 ms em A Escuta T1E2. As faixas em inglês e em português da versão dublada concordaram em 0,2 s nos dois casos. A sincronia de Carros ainda não foi conferida assistindo.
+Os testes usaram uma amostra sintética 4K HEVC de 10 bits com sinalização PQ. Conferiram o SHA-256 de cada pacote de vídeo, a correção de 600 ms de atraso, a rejeição de um corte diferente e a leitura do MKV pelo endereço HTTP local, inclusive por intervalos de bytes. O teste real em A Escuta, T1E1, usou vídeo 2160p e áudio do Blu-ray 720p dual áudio, ambos via Torrentio com TorBox. O Nuvio Desktop reproduziu a faixa Português (Brasil). O SHA-256 do vídeo HEVC ficou idêntico. O cliente Stremio Desktop ainda não foi testado neste computador. O alinhamento pelo áudio estimou +13,72 s em Carros, com 4K UHD e dublagem WEB-DL open matte 18,8 s mais longa, que a comparação de imagem rejeitava, e −20 ms em A Escuta T1E2. As faixas em inglês e em português da versão dublada concordaram em 0,2 s nos dois casos. A sincronia de Carros foi conferida assistindo e bateu. O HLS foi testado pelo servidor HTTP e pelo libmpv no Carros 4K: 19,3 s para iniciar, saltos de 13,0 s e 10,8 s, 3 faixas e diferença A/V de 33 a 42 ms. O teste `test_hls_http` monta playlists, init e segmentos sintéticos e confere os tamanhos e o `Content-Length`. O Fire Stick ainda não foi testado.
 

@@ -6,6 +6,7 @@ import operator
 import os
 import re
 import shutil
+import socket
 import statistics
 import struct
 import subprocess
@@ -18,11 +19,13 @@ from pathlib import Path
 from threading import BoundedSemaphore, Lock
 from urllib.parse import unquote, urlsplit
 
+import hls
 from sources import NuvioSources, SourceChoice, direct_media_url
 from time import monotonic
 
 ROOT = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
+BIND = "0.0.0.0"
 PORT = 7014
 CHILD_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 ID_PATTERN = r"tt[0-9]{7,}(?::[0-9]+:[0-9]+)?"
@@ -32,7 +35,7 @@ MAX_SHIFT = 5
 WINDOW = 12
 MANIFEST = {
     "id": "local.dublagem4k",
-    "version": "0.3.2",
+    "version": "0.4.0",
     "name": "Dublagem 4K Local",
     "description": "Combina vídeo 4K e dublagem em português durante a reprodução.",
     "resources": ["stream"],
@@ -92,6 +95,7 @@ def run_tool(name, args, *, capture=True, timeout=None):
     return completed.stdout
 
 
+@lru_cache(maxsize=64)
 def probe(source):
     result = run_tool("ffprobe", [
         "-v", "error", *input_options(source), "-show_streams", "-show_format",
@@ -515,6 +519,49 @@ def edl_document(video, dub, offset):
     return "\n".join(lines) + "\n"
 
 
+def build_hls_session(server, identifier):
+    """Builds the HLS plan for the first pair that can be aligned, with direct links."""
+    media_type = "series" if ":" in identifier else "movie"
+    choice = server.sources.lookup(media_type, identifier) if server.sources else SourceChoice()
+    if not choice.pairs:
+        raise hls.HlsError("As fontes para esta combinação não estão disponíveis.")
+    error = None
+    for video, dub in choice.pairs:
+        try:
+            offset = int(server.offsets.get(video, dub).result())
+            video, dub = direct_media_url(video), direct_media_url(dub)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                video_info, dub_info = pool.map(probe, (video, dub))
+            image = video_stream(video_info)
+            if image is None:
+                raise MediaError("A fonte 4K não tem vídeo.")
+            tracks = audio_streams(dub_info)
+            selected = None
+            if len(tracks) == 1 and tracks[0].get("tags", {}).get("language", "und").lower() in {"", "und", "mis"}:
+                selected = tracks[0]["index"]
+            selected = choose_audio(dub_info, selected)
+            cues = hls.mkv_cues(video)
+            if not cues:
+                raise hls.HlsError("A fonte 4K não tem pontos de corte para o HLS.")
+            return hls.build_session(
+                tool_path("ffmpeg"), input_options, video, dub, video_info, dub_info,
+                image, selected, offset, cues,
+            )
+        except (hls.HlsError, MediaError, OSError, ValueError, subprocess.TimeoutExpired) as caught:
+            error = caught
+    raise hls.HlsError(str(error) if error else "Nenhuma fonte pôde ser preparada para o HLS.")
+
+
+def lan_address():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("8.8.8.8", 80))
+            address = probe.getsockname()[0]
+        return None if address.startswith("127.") else address
+    except OSError:
+        return None
+
+
 def mux(args, destination):
     if destination.exists():
         raise MediaError(f"Já existe uma versão pronta em {destination}.")
@@ -551,6 +598,11 @@ def parse_range(header, size):
 class AddonServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.hls = hls.Sessions()
+
+
 
 class StremioHandler(BaseHTTPRequestHandler):
     def cors(self):
@@ -584,23 +636,36 @@ class StremioHandler(BaseHTTPRequestHandler):
             key = identifier.replace(":", "_")
             file = self.server.media_dir / (key + ".mkv")
             choice = self.source_choice(media_type, identifier)
-            base = f"http://{HOST}:{self.server.server_port}"
+            base = self.base_url()
             streams = []
             if choice.pairs:
                 # Align the best pair while the user is still picking a source.
                 self.server.offsets.get(*choice.pairs[0])
-                streams.append({
+                hls_stream = {
+                    "name": "Dublagem 4K Local",
+                    "description": "4K · PT-BR · HLS · permite avançar",
+                    "url": f"{base}/hls/{key}/master.m3u8",
+                    "behaviorHints": {"notWebReady": True},
+                }
+                edl_stream = {
                     "name": "Dublagem 4K Local",
                     "description": "4K · PT-BR · TorBox · permite avançar",
                     "url": f"{base}/edl/{key}.edl",
                     "behaviorHints": {"notWebReady": True},
-                })
-                streams.append({
+                }
+                live_stream = {
                     "name": "Dublagem 4K Local",
                     "description": "4K · PT-BR sob demanda · TorBox",
                     "url": f"{base}/live/{key}.mkv",
                     "behaviorHints": {"notWebReady": True},
-                })
+                }
+                if self.is_remote():
+                    # ExoPlayer on the TV reads HLS, not the mpv EDL.
+                    streams += [hls_stream, edl_stream, live_stream]
+                    server, title = self.server, identifier
+                    server.hls.plan(key, lambda: build_hls_session(server, title))
+                else:
+                    streams += [edl_stream, live_stream, hls_stream]
             if not choice.native and file.is_file():
                 streams.append({
                     "name": "Dublagem 4K Local",
@@ -624,11 +689,101 @@ class StremioHandler(BaseHTTPRequestHandler):
             self.send_media(self.server.media_dir / match[1], body)
             return
 
+        hls_key = r"tt[0-9]{7,}(?:_[0-9]+_[0-9]+)?"
+        if match := re.fullmatch(rf"/hls/({hls_key})/master\.m3u8", path):
+            self.send_hls_master(match[1].replace("_", ":"), body)
+            return
+
+        if match := re.fullmatch(rf"/hls/({hls_key})/(video|dub|orig)\.m3u8", path):
+            self.send_hls_playlist(match[1].replace("_", ":"), match[2], body)
+            return
+
+        if match := re.fullmatch(rf"/hls/({hls_key})/(video|dub|orig)_init\.mp4", path):
+            self.send_hls_init(match[1].replace("_", ":"), match[2], body)
+            return
+
+        if match := re.fullmatch(rf"/hls/({hls_key})/(video|dub|orig)_([0-9]+)\.m4s", path):
+            self.send_hls_segment(match[1].replace("_", ":"), match[2], int(match[3]), body)
+            return
+
         self.send_error(404)
 
     def source_choice(self, media_type, identifier):
         sources = getattr(self.server, "sources", None)
         return sources.lookup(media_type, identifier) if sources else SourceChoice()
+
+    def base_url(self):
+        # The TV must receive the LAN address, the PC the loopback one; both come from the request.
+        host = self.headers.get("Host") or f"{HOST}:{self.server.server_port}"
+        if not re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", host):
+            host = f"{HOST}:{self.server.server_port}"
+        return f"http://{host}"
+
+    def is_remote(self):
+        return self.client_address[0] not in {"127.0.0.1", "::1"}
+
+    def hls_session(self, identifier):
+        key = identifier.replace(":", "_")
+        return self.server.hls.session(key, lambda: build_hls_session(self.server, identifier))
+
+    def send_hls_error(self, error):
+        message = re.sub(r"https?://[^\s]+", "[link HTTPS]", str(error))
+        self.send_error(502, message[-240:] or "O fluxo HLS não ficou pronto.")
+
+    def send_hls_master(self, identifier, body):
+        try:
+            session = self.hls_session(identifier)
+        except (hls.HlsError, MediaError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            self.send_hls_error(error)
+            return
+        self.send_bytes(session.master.encode("utf-8"), "application/vnd.apple.mpegurl", body)
+
+    def send_hls_playlist(self, identifier, name, body):
+        try:
+            session = self.hls_session(identifier)
+        except (hls.HlsError, MediaError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            self.send_hls_error(error)
+            return
+        track = session.tracks.get(name)
+        if track is None:
+            self.send_error(404)
+            return
+        playlist = hls.media_playlist(name, track.points)
+        self.send_bytes(playlist.encode("utf-8"), "application/vnd.apple.mpegurl", body)
+
+    def send_hls_init(self, identifier, name, body):
+        try:
+            session = self.hls_session(identifier)
+        except (hls.HlsError, MediaError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            self.send_hls_error(error)
+            return
+        track = session.tracks.get(name)
+        if track is None:
+            self.send_error(404)
+            return
+        try:
+            data = track.get_init(timeout=60)
+        except hls.HlsError as error:
+            self.send_hls_error(error)
+            return
+        self.send_bytes(data, "video/mp4", body)
+
+    def send_hls_segment(self, identifier, name, index, body):
+        try:
+            session = self.hls_session(identifier)
+        except (hls.HlsError, MediaError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            self.send_hls_error(error)
+            return
+        track = session.tracks.get(name)
+        if track is None or not 0 <= index < track.count:
+            self.send_error(404)
+            return
+        try:
+            data = track.get_segment_bytes(index, timeout=120)
+        except hls.HlsError as error:
+            self.send_hls_error(error)
+            return
+        self.send_bytes(data, "video/iso.segment", body)
 
     def live_headers(self):
         self.close_connection = True
@@ -787,15 +942,19 @@ def main():
                 args.id = f"{imdb}:{int(season)}:{int(episode)}"
             mux(args, args.media_dir.resolve() / (args.id.replace(":", "_") + ".mkv"))
         else:
-            with AddonServer((HOST, args.port), StremioHandler) as server:
+            with AddonServer((BIND, args.port), StremioHandler) as server:
                 server.media_dir = args.media_dir.resolve()
                 server.sources = NuvioSources()
                 server.live_slots = BoundedSemaphore(2)
                 server.offsets = Offsets(server.media_dir / "atrasos.json")
-                print(f"Adicione no Nuvio ou no Stremio Desktop: http://{HOST}:{server.server_port}/manifest.json", flush=True)
+                local = f"http://{HOST}:{server.server_port}/manifest.json"
+                print(f"No PC: {local}", flush=True)
+                if address := lan_address():
+                    print(f"Na TV (mesma rede): http://{address}:{server.server_port}/manifest.json", flush=True)
                 try:
                     server.serve_forever()
                 finally:
+                    server.hls.close()
                     server.sources.close()
                     server.offsets.close()
     except subprocess.TimeoutExpired:

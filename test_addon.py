@@ -294,6 +294,67 @@ class DublagemTest(unittest.TestCase):
                 server.shutdown()
                 process.join()
 
+    def test_hls_http(self):
+        import hls
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, dub = root / "hls-video.mkv", root / "hls-dub.mkv"
+            addon.run_tool("ffmpeg", [
+                "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=36",
+                "-c:v", "libx264", "-preset", "ultrafast", "-g", "48",
+                "-keyint_min", "48", "-sc_threshold", "0", str(video),
+            ], capture=False)
+            addon.run_tool("ffmpeg", [
+                "-v", "error", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=36",
+                "-c:a", "aac", str(dub),
+            ], capture=False)
+            video_info, dub_info = addon.probe(str(video)), addon.probe(str(dub))
+            image = addon.video_stream(video_info)
+            dub_track = addon.audio_streams(dub_info)[0]
+            cues = [float(index * 4) for index in range(10)]
+            session = hls.build_session(
+                addon.tool_path("ffmpeg"), addon.input_options, str(video), str(dub),
+                video_info, dub_info, image, dub_track, 0, cues,
+            )
+            server = addon.AddonServer((addon.HOST, 0), addon.StremioHandler)
+            server.media_dir = root
+            process = Thread(target=server.serve_forever, daemon=True)
+            process.start()
+            try:
+                with patch.object(addon, "build_hls_session", return_value=session):
+                    url = f"http://{addon.HOST}:{server.server_port}/hls/tt1234567"
+                    with urlopen(url + "/master.m3u8") as response:
+                        master = response.read().decode("utf-8")
+                        self.assertEqual(response.status, 200)
+                    self.assertIn('AUDIO="audio"', master)
+                    self.assertIn("video.m3u8", master)
+                    with urlopen(url + "/video.m3u8") as response:
+                        playlist = response.read().decode("utf-8")
+                    self.assertIn('#EXT-X-MAP:URI="video_init.mp4"', playlist)
+                    self.assertEqual(playlist.count("#EXTINF:"), len(cues) - 1)
+                    with urlopen(url + "/video_init.mp4") as response:
+                        init = response.read()
+                    self.assertEqual(init[4:8], b"ftyp")
+                    with urlopen(url + "/video_0.m4s") as response:
+                        segment = response.read()
+                        self.assertEqual(int(response.headers["Content-Length"]), len(segment))
+                    self.assertEqual(segment[4:8], b"moof")
+                    with urlopen(url + "/dub_0.m4s") as response:
+                        self.assertGreater(len(response.read()), 0)
+                    with urlopen(Request(url + "/master.m3u8", method="HEAD")) as response:
+                        self.assertGreater(int(response.headers["Content-Length"]), 0)
+                    with self.assertRaises(HTTPError) as error:
+                        urlopen(url + "/video_9999.m4s")
+                    with error.exception as response:
+                        self.assertEqual(response.code, 404)
+            finally:
+                server.shutdown()
+                server.server_close()
+                server.hls.close()
+                session.close()
+                process.join()
+
 
 if __name__ == "__main__":
     unittest.main()
