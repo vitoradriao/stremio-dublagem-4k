@@ -1,0 +1,51 @@
+# Dublagem 4K Local
+
+O add-on procura um vídeo 2160p em cache no TorBox e uma versão com áudio em português para o mesmo filme ou episódio. O FFmpeg compara cenas das duas versões e, ao apertar play, entrega o MKV conforme o Nuvio o lê. O vídeo 4K mantém a codificação original e a dublagem fica como faixa padrão.
+
+## Usar no Nuvio Desktop
+
+Abra o PowerShell na pasta do projeto e inicie o servidor.
+
+~~~powershell
+py addon.py serve
+~~~
+
+No Nuvio Desktop, abra **Configurações → Mídia → Conteúdo e descoberta → Addons** e adicione **http://127.0.0.1:7014/manifest.json**. Mova **Dublagem 4K Local** para o início dos add-ons para ela ser a primeira aba de fonte, após **Todos**, quando oferecer um resultado.
+
+O add-on usa o Torrentio com TorBox e os demais add-ons HTTPS habilitados no perfil ativo do Nuvio Desktop. Ele procura por áudio em português nos nomes e descrições das fontes. Quando encontra um resultado 2160p identificado como dublado nas fontes consultadas, deixa a opção pronta a cargo do provedor. Scrapers nativos do Nuvio e fontes que exigem cabeçalhos personalizados ficam fora da consulta.
+
+Em **4K · PT-BR sob demanda · TorBox**, os dois fluxos são lidos pela rede durante o play, sem gerar um arquivo no disco. A confirmação de sincronia pode atrasar o início por alguns segundos. Com FFmpeg 8.0 ou superior, o MKV informa a duração total logo no início. O modo sob demanda serve um fluxo sequencial. A versão preparada abaixo permite pular para qualquer ponto do episódio.
+
+O projeto usa Python 3.10 ou superior, FFmpeg e FFprobe. No computador em que foi desenvolvido, os binários portáteis já estão em %LOCALAPPDATA%\StremioDublagem4K\ffmpeg. Em outro computador, coloque [FFmpeg e FFprobe](https://ffmpeg.org/download.html) no PATH. O Stremio Desktop aceita o mesmo manifesto, e a descoberta automática lê as fontes do perfil do Nuvio neste PC.
+
+## Preparar um episódio
+
+Pegue os dois arquivos do mesmo episódio. Você pode usar arquivos baixados pelo TorBox ou links diretos HTTPS para o vídeo. Para comparação automática, os links precisam permitir que o FFmpeg salte para outras partes do arquivo. Arquivos locais foram usados no teste de reprodução. Com links diretos, o programa lê as fontes pela rede e grava o MKV final antes do play.
+
+~~~powershell
+py addon.py preparar --id tt1234567:2:5 --video "D:\Series\S02E05-4K.mkv" --dub "D:\Series\S02E05-dublado.mkv"
+~~~
+
+Substitua tt1234567 pelo IMDb da **série** e ajuste a temporada e o episódio no fim do ID. Para um filme, use só o IMDb do filme. Quando terminar, reabra as fontes do item no Nuvio ou no Stremio e selecione **Dublagem 4K Local**.
+
+O MKV vai para a pasta **media** do projeto e ocupa aproximadamente o tamanho do original 4K mais a nova faixa. Para usar outro disco, indique a mesma pasta ao iniciar o servidor e ao preparar o vídeo.
+
+~~~powershell
+py addon.py --media-dir "D:\Dublagem4K" serve
+py addon.py --media-dir "D:\Dublagem4K" preparar --id tt1234567:2:5 --video "D:\Series\S02E05-4K.mkv" --dub "D:\Series\S02E05-dublado.mkv"
+~~~
+
+## Escolher a faixa ou ajustar a sincronia
+
+O comando de listagem ajuda quando a faixa brasileira estiver sem identificação ou houver várias opções em português.
+
+~~~powershell
+py addon.py tracks "D:\Series\S02E05-dublado.mkv"
+~~~
+
+Acrescente **--audio-track 2** ao comando de preparo, usando o índice exibido. Quando houver só uma faixa identificada como Português sem indicação de país, o add-on entende que ela é a dublagem que você escolheu ao indicar a origem. Verifique se é PT-BR.
+
+O modo automático compara cinco janelas de imagem ao longo do vídeo e estima um ajuste constante, de até aproximadamente cinco segundos e em passos de 100 ms. Se os trechos não coincidirem o suficiente ou indicarem mudanças de atraso, ele interrompe o preparo. Para duas versões do mesmo corte com atraso conhecido, use **--offset-ms -600** para adiantar o áudio em 600 ms ou **--offset-ms 350** para atrasá-lo em 350 ms. Diferenças de corte ou velocidade podem exigir sincronização por trecho.
+
+Os testes usaram uma amostra sintética 4K HEVC de 10 bits com sinalização PQ. Conferiram o SHA-256 de cada pacote de vídeo, a correção de 600 ms de atraso, a rejeição de um corte diferente e a leitura do MKV pelo endereço HTTP local, inclusive por intervalos de bytes. O teste real em A Escuta, T1E1, usou vídeo 2160p e áudio do Blu-ray 720p dual áudio, ambos via Torrentio com TorBox. O Nuvio Desktop reproduziu a faixa Português (Brasil). O SHA-256 do vídeo HEVC ficou idêntico. O cliente Stremio Desktop ainda não foi testado neste computador.
+
