@@ -30,7 +30,7 @@ MAX_SHIFT = 5
 WINDOW = 12
 MANIFEST = {
     "id": "local.dublagem4k",
-    "version": "0.2.5",
+    "version": "0.2.6",
     "name": "Dublagem 4K Local",
     "description": "Combina vídeo 4K e dublagem em português durante a reprodução.",
     "resources": ["stream"],
@@ -68,7 +68,9 @@ def resolve_source(value):
 
 def input_options(source):
     if source.startswith("https://"):
-        return ["-protocol_whitelist", "https,tls,tcp", "-rw_timeout", "15000000"]
+        # The CDN sometimes drops the connection mid-read, which FFmpeg otherwise treats as the end of the file.
+        return ["-protocol_whitelist", "https,tls,tcp", "-rw_timeout", "15000000",
+                "-reconnect", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "5"]
     return ["-protocol_whitelist", "file"]
 
 
@@ -158,12 +160,20 @@ def duration(info, track):
     raise MediaError("Não consegui ler a duração do arquivo.")
 
 
-def samples(source, track, start, stops):
+def gpu_format(track):
+    # 4K HEVC on the CPU took 15-40 s per window and hit the 30 s timeout; D3D11 gives identical frames.
+    return {"yuv420p10le": "p010le", "yuv420p": "nv12"}.get(track.get("pix_fmt")) if os.name == "nt" else None
+
+
+def samples(source, track, start, stops, download=None):
+    # Dropping to 10 fps before hwdownload avoids copying every 4K frame to system memory.
+    decode = ["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"] if download else []
+    copy = f"hwdownload,format={download}," if download else ""
     raw = run_tool("ffmpeg", [
-        "-hide_banner", "-v", "error", "-nostdin", *input_options(source),
+        "-hide_banner", "-v", "error", "-nostdin", *input_options(source), *decode,
         "-ss", f"{start:.3f}", "-threads", "2", "-i", source, "-map", f"0:{track}",
         "-an", "-sn", "-dn", "-filter_threads", "1",
-        "-vf", f"fps={FPS},scale=16:9:flags=area,format=gray",
+        "-vf", f"fps={FPS},{copy}scale=16:9:flags=area,format=gray",
         "-frames:v", str(stops), "-c:v", "rawvideo", "-threads", "1",
         "-f", "rawvideo", "-",
     ], timeout=30)
@@ -211,14 +221,20 @@ def auto_offset(video, dub, video_track, dub_track, video_duration, dub_duration
         starts = [first + index * (last - first) / 4 for index in range(5)]
     else:
         starts = [min(last - window / FPS, max(first, common_duration * fraction))
-                  for fraction in (0.03, 0.25, 0.49, 0.71, 0.90)]
+                  # 0.90 lands in end credits, which differ between releases (dub credits, studio cards).
+                  for fraction in (0.03, 0.25, 0.49, 0.71, 0.85)]
 
     print("Comparando cinco trechos da imagem para estimar o atraso...")
 
     def match_position(position):
         start = round(starts[position], 1)
         try:
-            reference = samples(video, video_track["index"], start, window)
+            try:
+                reference = samples(video, video_track["index"], start, window, gpu_format(video_track))
+            except MediaError:
+                if not gpu_format(video_track):
+                    raise
+                reference = samples(video, video_track["index"], start, window)
             candidates = samples(dub, dub_track["index"], start - MAX_SHIFT, 2 * MAX_SHIFT * FPS + window)
         except (MediaError, OSError, subprocess.TimeoutExpired):
             if parallel:
@@ -359,10 +375,15 @@ def mux_arguments(video, dub, selected=None, offset=None, *, label_confirms_audi
         dub_video_duration = duration(dub_info, dub_image)
         if abs(video_duration - dub_video_duration) > MAX_SHIFT + 3:
             raise MediaError("As durações do vídeo indicam cortes ou velocidades diferentes.")
-        if label_confirms_audio and (shared := shared_audio_tracks(video_info, dub_info, selected)):
-            shared_audio_offset(video, dub, shared, video_duration, dub_video_duration)
-        # The shared soundtrack can be delayed against its own video.
-        offset = auto_offset(video, dub, image, dub_image, video_duration, dub_video_duration, parallel=label_confirms_audio)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            # Only a consistency guard, so it runs alongside the image check instead of before it.
+            guard = None
+            if label_confirms_audio and (shared := shared_audio_tracks(video_info, dub_info, selected)):
+                guard = pool.submit(shared_audio_offset, video, dub, shared, video_duration, dub_video_duration)
+            # The shared soundtrack can be delayed against its own video.
+            offset = auto_offset(video, dub, image, dub_image, video_duration, dub_video_duration, parallel=label_confirms_audio)
+            if guard:
+                guard.result()
     dub_duration = duration(dub_info, selected)
     offset_seconds = offset / 1000
     if not -dub_duration < offset_seconds < video_duration:

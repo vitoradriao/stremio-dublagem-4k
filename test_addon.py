@@ -114,6 +114,23 @@ class DublagemTest(unittest.TestCase):
         self.assertEqual(args[args.index("-ss") + 1], "0.750")
         self.assertNotIn("-itsoffset", args)
 
+    def test_alinhamento_volta_para_cpu_sem_gpu(self):
+        randomizer = random.Random(3)
+        frames = [tuple(randomizer.uniform(-2, 2) for _ in range(addon.FRAME_SIZE)) for _ in range(400)]
+        modes = set()
+
+        def fake_samples(source, track, start, stops, download=None):
+            modes.add(download)
+            if download:
+                raise addon.MediaError("d3d11va indisponível")
+            first = round(start * addon.FPS)
+            return frames[first:first + stops]
+
+        image = {"index": 0, "pix_fmt": "yuv420p10le"}
+        with patch.object(addon, "samples", side_effect=fake_samples):
+            self.assertEqual(addon.auto_offset("v", "d", image, image, 30, 30), 0)
+        self.assertEqual(modes, {None, addon.gpu_format(image)})
+
     def cli(self, media, identifier, video, dub, *extra):
         return subprocess.run(
             [sys.executable, str(addon.ROOT / "addon.py"), "--media-dir", str(media), "preparar",
