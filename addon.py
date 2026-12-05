@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -9,11 +10,11 @@ import struct
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 from urllib.parse import unquote, urlsplit
 
 from sources import NuvioSources, SourceChoice, direct_media_url
@@ -30,7 +31,7 @@ MAX_SHIFT = 5
 WINDOW = 12
 MANIFEST = {
     "id": "local.dublagem4k",
-    "version": "0.3.0",
+    "version": "0.3.1",
     "name": "Dublagem 4K Local",
     "description": "Combina vídeo 4K e dublagem em português durante a reprodução.",
     "resources": ["stream"],
@@ -419,6 +420,49 @@ def live_arguments(video, dub, _cache_period):
     return mux_arguments(video, dub, label_confirms_audio=True)
 
 
+class Offsets:
+    """Delay per pair of releases, kept on disk so replays and resume skip the alignment."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = Lock()
+        self.pool = ThreadPoolExecutor(max_workers=2)
+        self.running = {}
+        try:
+            self.saved = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.saved = {}
+
+    def get(self, video, dub):
+        # Hashed so the TorBox key inside the add-on URLs never reaches the disk.
+        key = hashlib.sha256(f"{video}\n{dub}".encode()).hexdigest()
+        with self.lock:
+            if key in self.saved:
+                known = Future()
+                known.set_result(self.saved[key])
+                return known
+            task, started = self.running.get(key, (None, 0))
+            # Keep a failure for two minutes so mpv's retry through yt-dlp does not align again.
+            if task is None or (task.done() and monotonic() - started > 120):
+                task, started = self.pool.submit(self.measure, key, video, dub), monotonic()
+                self.running[key] = (task, started)
+            return task
+
+    def measure(self, key, video, dub):
+        _, offset = live_arguments(video, dub, int(monotonic() // 180))
+        with self.lock:
+            self.saved[key] = offset
+            self.running.pop(key, None)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(self.saved), encoding="utf-8")
+            temporary.replace(self.path)
+        return offset
+
+    def close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+
 def edl_document(video, dub, offset):
     # mpv ignores a negative start, so a dub that must play later starts the 4K video later instead.
     lines = ["# mpv EDL v0"]
@@ -499,6 +543,8 @@ class StremioHandler(BaseHTTPRequestHandler):
             base = f"http://{HOST}:{self.server.server_port}"
             streams = []
             if choice.pairs:
+                # Align the best pair while the user is still picking a source.
+                self.server.offsets.get(*choice.pairs[0])
                 streams.append({
                     "name": "Dublagem 4K Local",
                     "description": "4K · PT-BR · TorBox · permite avançar",
@@ -582,7 +628,7 @@ class StremioHandler(BaseHTTPRequestHandler):
         choice = self.source_choice("series" if ":" in identifier else "movie", identifier)
         for video, dub in choice.pairs:
             try:
-                _, offset = live_arguments(video, dub, int(monotonic() // 180))
+                offset = self.server.offsets.get(video, dub).result()
             except (MediaError, OSError, subprocess.TimeoutExpired, ValueError):
                 continue
             self.send_bytes(edl_document(video, dub, offset).encode("utf-8"), "text/plain; charset=utf-8", body)
@@ -701,11 +747,13 @@ def main():
                 server.media_dir = args.media_dir.resolve()
                 server.sources = NuvioSources()
                 server.live_slots = BoundedSemaphore(2)
+                server.offsets = Offsets(server.media_dir / "atrasos.json")
                 print(f"Adicione no Nuvio ou no Stremio Desktop: http://{HOST}:{server.server_port}/manifest.json", flush=True)
                 try:
                     server.serve_forever()
                 finally:
                     server.sources.close()
+                    server.offsets.close()
     except subprocess.TimeoutExpired:
         print("Erro: a leitura da fonte excedeu o tempo disponível.", file=sys.stderr)
         return 1

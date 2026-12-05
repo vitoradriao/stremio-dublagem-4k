@@ -221,12 +221,22 @@ class DublagemTest(unittest.TestCase):
                     self.assertEqual(response.code, 416)
 
                 server.live_slots = BoundedSemaphore(2)
+                server.offsets = addon.Offsets(media / "atrasos.json")
                 server.sources = SimpleNamespace(lookup=lambda *args: SourceChoice(pairs=((str(video), str(dub)),)))
                 with urlopen(url + "/stream/series/tt1234567:2:5.json") as response:
                     edl_url, stream_url = [item["url"] for item in json.load(response)["streams"][:2]]
                     self.assertIn("/live/", stream_url)
+                expected = f"%{len(str(dub))}%{dub},start=0.600"
                 with urlopen(edl_url, timeout=60) as response:
-                    self.assertIn(f"%{len(str(dub))}%{dub},start=0.600", response.read().decode("utf-8"))
+                    self.assertIn(expected, response.read().decode("utf-8"))
+                saved = (media / "atrasos.json").read_text(encoding="utf-8")
+                self.assertEqual(list(json.loads(saved).values()), [-600])
+                self.assertNotIn(str(dub), saved)
+                # A restart reads the saved delay instead of aligning again.
+                server.offsets = addon.Offsets(media / "atrasos.json")
+                with patch.object(addon, "live_arguments", side_effect=AssertionError("alinhou de novo")):
+                    with urlopen(edl_url, timeout=5) as response:
+                        self.assertIn(expected, response.read().decode("utf-8"))
                 with urlopen(Request(stream_url, method="HEAD")) as response:
                     self.assertEqual(response.headers["Accept-Ranges"], "none")
                 with urlopen(stream_url, timeout=30) as response:
@@ -241,7 +251,7 @@ class DublagemTest(unittest.TestCase):
                 tracks = stream_info["streams"]
                 self.assertEqual((tracks[0]["width"], tracks[0]["height"]), (3840, 2160))
                 self.assertEqual([track["tags"]["language"] for track in tracks[1:]], ["por", "eng"])
-                self.assertEqual(sorted(path.name for path in media.iterdir()), ["tt1234567_2_5.mkv", "tt2345678.mkv"])
+                self.assertEqual(sorted(path.name for path in media.iterdir()), ["atrasos.json", "tt1234567_2_5.mkv", "tt2345678.mkv"])
 
                 server.sources.lookup = lambda *args: SourceChoice(native=True)
                 with urlopen(url + "/stream/series/tt1234567:2:5.json") as response:
