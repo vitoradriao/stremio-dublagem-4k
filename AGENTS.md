@@ -49,6 +49,6 @@ Add-on Stremio para o Nuvio Desktop. Para cada filme ou episódio, ele junta o v
 
 ## Próximos passos
 
-1. Abrir o manifesto pelo endereço LAN no Nuvio e testar no Fire Stick: conferir o HLS, o áudio PT-BR padrão e os saltos. O add-on sincronizado na conta ainda aponta para `127.0.0.1`; trocar por `http://192.168.1.2:7014/manifest.json`.
+1. Testar no Fire Stick: a conta do Nuvio já está com o manifesto `http://192.168.1.2:7014/manifest.json`; abrir o app na TV, deixar sincronizar e conferir o HLS, o áudio PT-BR padrão e os saltos. Se o IP do PC mudar, trocar o endereço na conta.
 2. The Wire T1E1 (`tt0306414:1:1`): o nó do TorBox não respondia TCP antes. Tentar de novo mais tarde.
 3. Ideias ainda não feitas: testar no Stremio Desktop; detectar mudança de atraso no meio do vídeo (cortes diferentes) e avisar.

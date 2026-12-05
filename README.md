@@ -22,13 +22,13 @@ O projeto usa Python 3.10 ou superior, FFmpeg e FFprobe. No computador em que fo
 
 ## Na TV (Fire Stick)
 
-O servidor agora escuta na rede local e sobe junto com o Windows pelo atalho **Dublagem 4K Local**. No Nuvio da TV, adicione o manifesto pelo IPv4 deste PC:
+O servidor agora escuta na rede local e sobe junto com o Windows pelo atalho **Dublagem 4K Local**. A conta do Nuvio já está com o manifesto pelo IPv4 deste PC:
 
 ~~~text
 http://192.168.1.2:7014/manifest.json
 ~~~
 
-O IP pode mudar se o roteador trocar o endereço; confira o IPv4 atual neste PC. O Fire Stick e o PC precisam estar na mesma rede. O PC tem que ficar ligado e com o servidor rodando.
+Se o IP mudar, troque o endereço na conta do Nuvio; confira o IPv4 atual neste PC. O Fire Stick e o PC precisam estar na mesma rede. O PC tem que ficar ligado e com o servidor rodando.
 
 Na TV, a primeira fonte é **4K · PT-BR · HLS · permite avançar**, que o ExoPlayer lê nativamente. O áudio Português (Brasil) já vem como padrão; o áudio original fica como segunda opção. Dá para pausar, avançar e retomar. O primeiro play leva cerca de 19 s porque o servidor abre os dois fluxos e corta o primeiro segmento; os saltos levam de 11 a 13 s. No PC, a fonte EDL continua vindo primeiro, porque o mpv lê o roteiro sem passar pelo HLS.
 
