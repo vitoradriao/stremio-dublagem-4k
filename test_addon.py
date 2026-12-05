@@ -109,10 +109,18 @@ class DublagemTest(unittest.TestCase):
             patch.object(addon, "shared_audio_offset", return_value=440),
             patch.object(addon, "auto_offset", return_value=-750) as align,
         ):
-            args = addon.mux_arguments(video_url, dub_url, label_confirms_audio=True)
+            args, offset = addon.mux_arguments(video_url, dub_url, label_confirms_audio=True)
         align.assert_called_once()
         self.assertEqual(args[args.index("-ss") + 1], "0.750")
         self.assertNotIn("-itsoffset", args)
+        self.assertEqual(offset, -750)
+
+    def test_edl_atrasa_video_ou_audio(self):
+        video, dub = "https://a/v", "https://a/d,x"
+        self.assertEqual(addon.edl_document(video, dub, 350), "# mpv EDL v0\n!new_stream\n%11%https://a/v,start=0.350\n"
+                         "!new_stream\n%13%https://a/d,x,start=0.000\n")
+        self.assertIn("%13%https://a/d,x,start=0.600\n", addon.edl_document(video, dub, -600))
+        self.assertIn("%11%https://a/v,start=0.000\n", addon.edl_document(video, dub, -600))
 
     def test_alinhamento_volta_para_cpu_sem_gpu(self):
         randomizer = random.Random(3)
@@ -215,8 +223,10 @@ class DublagemTest(unittest.TestCase):
                 server.live_slots = BoundedSemaphore(2)
                 server.sources = SimpleNamespace(lookup=lambda *args: SourceChoice(pairs=((str(video), str(dub)),)))
                 with urlopen(url + "/stream/series/tt1234567:2:5.json") as response:
-                    stream_url = json.load(response)["streams"][0]["url"]
+                    edl_url, stream_url = [item["url"] for item in json.load(response)["streams"][:2]]
                     self.assertIn("/live/", stream_url)
+                with urlopen(edl_url, timeout=60) as response:
+                    self.assertIn(f"%{len(str(dub))}%{dub},start=0.600", response.read().decode("utf-8"))
                 with urlopen(Request(stream_url, method="HEAD")) as response:
                     self.assertEqual(response.headers["Accept-Ranges"], "none")
                 with urlopen(stream_url, timeout=30) as response:

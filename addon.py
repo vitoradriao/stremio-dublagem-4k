@@ -30,7 +30,7 @@ MAX_SHIFT = 5
 WINDOW = 12
 MANIFEST = {
     "id": "local.dublagem4k",
-    "version": "0.2.6",
+    "version": "0.3.0",
     "name": "Dublagem 4K Local",
     "description": "Combina vídeo 4K e dublagem em português durante a reprodução.",
     "resources": ["stream"],
@@ -409,7 +409,7 @@ def mux_arguments(video, dub, selected=None, offset=None, *, label_confirms_audi
         "-disposition:a", "-default", "-disposition:a:0", "+default",
         "-metadata:s:a:0", "language=por", "-metadata:s:a:0", "title=Português (Brasil)",
         "-avoid_negative_ts", "disabled", *trim, *duration_metadata,
-    ]
+    ], offset
 
 
 @lru_cache(maxsize=12)
@@ -419,10 +419,18 @@ def live_arguments(video, dub, _cache_period):
     return mux_arguments(video, dub, label_confirms_audio=True)
 
 
+def edl_document(video, dub, offset):
+    # mpv ignores a negative start, so a dub that must play later starts the 4K video later instead.
+    lines = ["# mpv EDL v0"]
+    for url, start in ((video, max(offset, 0)), (dub, max(-offset, 0))):
+        lines += ["!new_stream", f"%{len(url.encode())}%{url},start={start / 1000:.3f}"]
+    return "\n".join(lines) + "\n"
+
+
 def mux(args, destination):
     if destination.exists():
         raise MediaError(f"Já existe uma versão pronta em {destination}.")
-    arguments = mux_arguments(args.video, args.dub, args.audio_track, args.offset_ms)
+    arguments, _ = mux_arguments(args.video, args.dub, args.audio_track, args.offset_ms)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".processando-", dir=destination.parent) as temporary:
         result = Path(temporary) / "video.mkv"
@@ -493,6 +501,12 @@ class StremioHandler(BaseHTTPRequestHandler):
             if choice.pairs:
                 streams.append({
                     "name": "Dublagem 4K Local",
+                    "description": "4K · PT-BR · TorBox · permite avançar",
+                    "url": f"{base}/edl/{key}.edl",
+                    "behaviorHints": {"notWebReady": True},
+                })
+                streams.append({
+                    "name": "Dublagem 4K Local",
                     "description": "4K · PT-BR sob demanda · TorBox",
                     "url": f"{base}/live/{key}.mkv",
                     "behaviorHints": {"notWebReady": True},
@@ -510,6 +524,10 @@ class StremioHandler(BaseHTTPRequestHandler):
         if match := re.fullmatch(r"/live/(tt[0-9]{7,}(?:_[0-9]+_[0-9]+)?)\.mkv", path):
             identifier = match[1].replace("_", ":")
             self.send_live(identifier, body)
+            return
+
+        if match := re.fullmatch(r"/edl/(tt[0-9]{7,}(?:_[0-9]+_[0-9]+)?)\.edl", path):
+            self.send_edl(match[1].replace("_", ":"), body)
             return
 
         if match := re.fullmatch(r"/media/(tt[0-9]{7,}(?:_[0-9]+_[0-9]+)?\.mkv)", path):
@@ -548,7 +566,7 @@ class StremioHandler(BaseHTTPRequestHandler):
         try:
             for video, dub in choice.pairs:
                 try:
-                    arguments = live_arguments(video, dub, int(monotonic() // 180))
+                    arguments, _ = live_arguments(video, dub, int(monotonic() // 180))
                     if self.pipe_live(arguments):
                         return
                 except (MediaError, OSError, subprocess.TimeoutExpired, ValueError):
@@ -556,6 +574,20 @@ class StremioHandler(BaseHTTPRequestHandler):
             self.send_error(502, "Nenhuma faixa disponível pôde ser sincronizada.")
         finally:
             self.server.live_slots.release()
+
+    def send_edl(self, identifier, body):
+        if not body:
+            self.send_bytes(b"", "text/plain; charset=utf-8", body)
+            return
+        choice = self.source_choice("series" if ":" in identifier else "movie", identifier)
+        for video, dub in choice.pairs:
+            try:
+                _, offset = live_arguments(video, dub, int(monotonic() // 180))
+            except (MediaError, OSError, subprocess.TimeoutExpired, ValueError):
+                continue
+            self.send_bytes(edl_document(video, dub, offset).encode("utf-8"), "text/plain; charset=utf-8", body)
+            return
+        self.send_error(502, "Nenhuma faixa disponível pôde ser sincronizada.")
 
     def pipe_live(self, arguments):
         process = subprocess.Popen(
@@ -580,10 +612,12 @@ class StremioHandler(BaseHTTPRequestHandler):
             process.wait()
 
     def send_json(self, data, body):
-        content = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_bytes(json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", body)
+
+    def send_bytes(self, content, content_type, body):
         self.send_response(200)
         self.cors()
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
