@@ -14,7 +14,7 @@ Add-on Stremio para o Nuvio Desktop. Para cada filme ou episódio, ele junta o v
 ## Rodar
 
 - Servidor: `pythonw -B addon.py serve` na pasta do projeto. Ele já inicia sozinho com o Windows pelo atalho **Dublagem 4K Local** em `shell:startup`.
-- O servidor escuta em `0.0.0.0:7014`. No PC, use `http://127.0.0.1:7014/manifest.json`; na TV, use o IPv4 da rede local, hoje `http://192.168.1.2:7014/manifest.json`. O endereço de cada fonte sai do cabeçalho `Host` da requisição.
+- O servidor escuta em `0.0.0.0:7014`. No PC, use `http://127.0.0.1:7014/manifest.json` ou o IPv4 da rede, hoje `http://192.168.1.2:7014/manifest.json`; na TV, use o IPv4. O endereço de cada fonte sai do cabeçalho `Host` da requisição, e o PC é reconhecido pelo IP de origem para continuar recebendo o EDL primeiro.
 - Antes de reiniciar, confira se não há `ffmpeg` filho rodando. Depois, `http://127.0.0.1:7014/manifest.json` deve mostrar a versão nova.
 - O player do Nuvio Desktop é o libmpv (`C:\Program Files\Nuvio\libmpv-2.dll`, mpv 0.40). Dá para testar fora do Nuvio carregando essa DLL via ctypes.
 

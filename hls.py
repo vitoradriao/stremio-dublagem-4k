@@ -304,6 +304,10 @@ class Track:
         if self.process is not None:
             if self.process.poll() is None:
                 self.process.kill()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
             self.process = None
         self.cond.notify_all()
 

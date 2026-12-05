@@ -601,6 +601,7 @@ class AddonServer(ThreadingHTTPServer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.hls = hls.Sessions()
+        self.lan_address = lan_address()
 
 
 
@@ -720,7 +721,8 @@ class StremioHandler(BaseHTTPRequestHandler):
         return f"http://{host}"
 
     def is_remote(self):
-        return self.client_address[0] not in {"127.0.0.1", "::1"}
+        # The PC can use its own LAN address; only another device has a different source IP.
+        return self.client_address[0] not in {"127.0.0.1", "::1", getattr(self.server, "lan_address", None)}
 
     def hls_session(self, identifier):
         key = identifier.replace(":", "_")
@@ -949,7 +951,7 @@ def main():
                 server.offsets = Offsets(server.media_dir / "atrasos.json")
                 local = f"http://{HOST}:{server.server_port}/manifest.json"
                 print(f"No PC: {local}", flush=True)
-                if address := lan_address():
+                if address := server.lan_address:
                     print(f"Na TV (mesma rede): http://{address}:{server.server_port}/manifest.json", flush=True)
                 try:
                     server.serve_forever()
